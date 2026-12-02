@@ -1,12 +1,12 @@
-
 {
   "name": "quote-listener",
   "version": "1.0.0",
-  "main": "index.js",
+  "main": "server.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node server.js"
   },
   "dependencies": {
+    "axios": "^1.7.2",
     "express": "^4.21.2",
     "ws": "^8.18.3"
   }
