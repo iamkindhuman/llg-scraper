@@ -25,37 +25,40 @@ let latestData = {
     timestamp: null
 };
 
-// USD/MYR rate cache
 let cachedUsdMyr = null;
 let lastUsdMyrFetch = 0;
-const USDMYR_CACHE_DURATION = 2000; // Reduced to 2 seconds for faster updates
 
-// Known hash from msgold.com.my
-const AJAX_HASH = 'c7345ad4580290c2971b1a5b43b0db0a';
-let cachedAjaxUrl = null;
+let msgoldParams = null;
+let msgoldCookie = '';
+let lastMsgoldRefresh = 0;
 
-// Helper function for HTTPS requests
+const MSGOLD_REFRESH_INTERVAL = 300000;
+
 function httpsGet(url, options = {}) {
     return new Promise((resolve, reject) => {
-        const req = https.get(url, { 
+        const req = https.get(url, {
             ...options,
             timeout: options.timeout || 15000,
             headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36',
                 ...options.headers
             }
         }, (res) => {
             let data = '';
+
             res.on('data', chunk => data += chunk);
+
             res.on('end', () => {
                 resolve({
                     status: res.statusCode,
-                    data: data
+                    data,
+                    headers: res.headers
                 });
             });
         });
-        
+
         req.on('error', reject);
+
         req.on('timeout', () => {
             req.destroy();
             reject(new Error('Request timeout'));
@@ -63,163 +66,186 @@ function httpsGet(url, options = {}) {
     });
 }
 
-// Function to extract prefix from msgold.com.my
+
 async function extractPrefix() {
     try {
-        console.log('🔍 Extracting prefix from msgold.com.my...');
-        
+        console.log('Fetching MS Gold homepage...');
+
         const response = await httpsGet('https://msgold.com.my/', {
+            timeout: 15000,
             headers: {
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9',
+                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
                 'Accept-Language': 'en-US,en;q=0.9',
-                'Cache-Control': 'no-cache'
+                'Cache-Control': 'no-cache',
+                'Referer': 'https://msgold.com.my/'
             }
         });
-        
+
+        if (response.status !== 200) {
+            throw new Error(`Homepage returned HTTP ${response.status}`);
+        }
+
         const html = response.data;
-        
-        // Try multiple patterns to find the prefix
-        let match = html.match(/ajax\("refg4","(\d+)_"\+s\+"_([a-f0-9]+)"/);
-        
+
+        const patterns = [
+            /ajax\(\s*["']refg4["']\s*,\s*["'](\d+)_["']\s*\+\s*s\s*\+\s*["']_([a-f0-9]{32})["']/i,
+            /["'](\d+)_["']\s*\+\s*s\s*\+\s*["']_([a-f0-9]{32})["']/i
+        ];
+
+        let match = null;
+
+        for (const pattern of patterns) {
+            match = html.match(pattern);
+            if (match) break;
+        }
+
         if (!match) {
-            // Alternative pattern
-            match = html.match(/"(\d+)_"\s*\+\s*s\s*\+\s*"_([a-f0-9]+)"/);
+            throw new Error('Could not extract MS Gold AJAX prefix and hash');
         }
-        
-        if (!match) {
-            // Another alternative
-            match = html.match(/ajax\([^,]+,[^,]*"(\d+)_/);
+
+        const cookies = response.headers['set-cookie'] || [];
+
+        if (cookies.length > 0) {
+            msgoldCookie = cookies
+                .map(cookie => cookie.split(';')[0])
+                .join('; ');
         }
-        
-        if (match) {
-            const prefix = match[1];
-            const hash = match[2] || AJAX_HASH;
-            console.log('✅ Found prefix:', prefix, 'hash:', hash);
-            return { prefix, hash };
-        }
-        
-        console.log('⚠️ Could not find prefix in page');
-        return null;
-        
+
+        const params = {
+            prefix: match[1],
+            hash: match[2]
+        };
+
+        console.log('MS Gold prefix:', params.prefix);
+        console.log('MS Gold hash:', params.hash);
+        console.log('Session cookie received:', !!msgoldCookie);
+
+        return params;
+
     } catch (error) {
-        console.error('❌ Error extracting prefix:', error.message);
+        console.error('MS Gold extraction error:', error.message);
         return null;
     }
 }
 
-// Generate AJAX URL for msgold.com.my
 function generateAjaxUrl(prefix, hash) {
     const timestamp = Math.floor(Date.now() / 1000);
     const seed = Math.random();
+
     const q = `${prefix}_${timestamp}_${hash}`;
-    
-    return `adminxsettings/__ajax2.php?fn=refg4&m=eval&f=&q=${q}&seed=${seed}`;
+
+    return `https://msgold.com.my/adminxsettings/__ajax2.php?fn=refg4&m=eval&f=&q=${q}&seed=${seed}`;
 }
 
-// Fetch USD/MYR rate from msgold.com.my
+async function refreshMsgoldSession() {
+    const params = await extractPrefix();
+
+    if (!params) {
+        return false;
+    }
+
+    msgoldParams = params;
+    lastMsgoldRefresh = Date.now();
+
+    return true;
+}
+
 async function fetchUsdMyr() {
     try {
+        console.log('Fetching MS Gold USD/MYR...');
+
         const now = Date.now();
-        
-        console.log('💱 Attempting to fetch USD/MYR rate...');
-        
-        // Force refresh URL every 5 minutes
-        if (!cachedAjaxUrl || (now - lastUsdMyrFetch) > 300000) {
-            console.log('🔄 Refreshing AJAX URL...');
-            cachedAjaxUrl = null; // Reset to force new extraction
-        }
-        
-        // Get fresh prefix if needed
-        if (!cachedAjaxUrl) {
-            const params = await extractPrefix();
-            if (params) {
-                cachedAjaxUrl = generateAjaxUrl(params.prefix, params.hash || AJAX_HASH);
-                console.log('📎 Generated URL:', cachedAjaxUrl);
-            } else {
-                // Fallback: try common prefixes
-                for (let testPrefix of ['3581', '794', '1360', '2104']) {
-                    const testUrl = generateAjaxUrl(testPrefix, AJAX_HASH);
-                    console.log('🔄 Testing prefix:', testPrefix);
-                    
-                    try {
-                        const response = await httpsGet(`https://msgold.com.my/${testUrl}`, {
-                            timeout: 10000,
-                            headers: {
-                                'X-Requested-With': 'XMLHttpRequest',
-                                'Referer': 'https://msgold.com.my/',
-                                'Cache-Control': 'no-cache'
-                            }
-                        });
-                        
-                        if (response.data.includes('updprc')) {
-                            cachedAjaxUrl = testUrl;
-                            console.log('✅ Working prefix found:', testPrefix);
-                            break;
-                        }
-                    } catch (e) {
-                        console.log('❌ Prefix', testPrefix, 'failed:', e.message);
-                        continue;
-                    }
-                }
+
+        if (
+            !msgoldParams ||
+            now - lastMsgoldRefresh >= MSGOLD_REFRESH_INTERVAL
+        ) {
+            console.log('Refreshing MS Gold parameters...');
+
+            const refreshed = await refreshMsgoldSession();
+
+            if (!refreshed) {
+                console.log('Unable to refresh MS Gold parameters');
+                return cachedUsdMyr;
             }
         }
-        
-        // Fetch with cached URL
-        if (cachedAjaxUrl) {
-            const response = await httpsGet(`https://msgold.com.my/${cachedAjaxUrl}`, {
-                timeout: 10000,
-                headers: {
-                    'X-Requested-With': 'XMLHttpRequest',
-                    'Referer': 'https://msgold.com.my/',
-                    'Cache-Control': 'no-cache'
-                }
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+
+            const ajaxUrl = generateAjaxUrl(
+                msgoldParams.prefix,
+                msgoldParams.hash
+            );
+
+            const headers = {
+                'Accept': '*/*',
+                'X-Requested-With': 'XMLHttpRequest',
+                'Referer': 'https://msgold.com.my/',
+                'Cache-Control': 'no-cache'
+            };
+
+            if (msgoldCookie) {
+                headers['Cookie'] = msgoldCookie;
+            }
+
+            const response = await httpsGet(ajaxUrl, {
+                timeout: 15000,
+                headers
             });
-            
+
+            if (response.status !== 200) {
+                throw new Error(`AJAX returned HTTP ${response.status}`);
+            }
+
             const data = response.data;
-            
-            // Extract spn2 (USD/MYR rate) - try multiple patterns
-            let spn2 = null;
-            
-            // Pattern 1: updprc('spn2','XXX.XX')
-            const spn2Match = data.match(/updprc\('spn2','([\d,]+\.?\d*)'\)/);
-            if (spn2Match) {
-                spn2 = parseFloat(spn2Match[1].replace(/,/g, ''));
-            }
-            
-            // Pattern 2: Look for any number near "USD" or "MYR"
-            if (!spn2) {
-                const usdMatch = data.match(/USD[^0-9]*([\d]+\.[\d]+)/);
-                if (usdMatch) {
-                    spn2 = parseFloat(usdMatch[1]);
+
+            const match = data.match(
+                /updprc\s*\(\s*['"]spn2['"]\s*,\s*['"]([\d,]+\.?\d*)['"]\s*\)/i
+            );
+
+            if (match) {
+                const rate = parseFloat(match[1].replace(/,/g, ''));
+
+                if (Number.isFinite(rate) && rate > 0) {
+                    if (cachedUsdMyr !== rate) {
+                        console.log(
+                            'USD/MYR updated:',
+                            cachedUsdMyr,
+                            '->',
+                            rate
+                        );
+                    }
+
+                    cachedUsdMyr = rate;
+                    lastUsdMyrFetch = Date.now();
+                    latestData.usdmyr = rate;
+
+                    return rate;
                 }
             }
-            
-            if (spn2 && !isNaN(spn2)) {
-                console.log('✅ USD/MYR rate (spn2):', spn2, '(previous:', cachedUsdMyr, ')');
+
+            console.log(
+                'USD/MYR not found. Response:',
+                data.substring(0, 300)
+            );
+
+            if (attempt === 0) {
+                console.log('Refreshing parameters and retrying...');
                 
-                // Update only if value actually changed
-                if (cachedUsdMyr !== spn2) {
-                    console.log('📊 USD/MYR updated from', cachedUsdMyr, 'to', spn2);
+                const refreshed = await refreshMsgoldSession();
+
+                if (!refreshed) {
+                    break;
                 }
-                
-                cachedUsdMyr = spn2;
-                lastUsdMyrFetch = now;
-                latestData.usdmyr = spn2;
-                
-                return spn2;
-            } else {
-                console.log('⚠️ spn2 not found in response. Response preview:', data.substring(0, 200));
             }
-        } else {
-            console.log('❌ No cached URL available');
         }
-        
-        // If all fails, return last cached value
-        console.log('⚠️ Returning cached value:', cachedUsdMyr);
+
+        console.log('Returning last cached USD/MYR:', cachedUsdMyr);
+
         return cachedUsdMyr;
-        
+
     } catch (error) {
-        console.error('❌ Error fetching USD/MYR:', error.message);
+        console.error('MS Gold USD/MYR error:', error.message);
         return cachedUsdMyr;
     }
 }
@@ -314,10 +340,14 @@ function connect() {
         }
     });
 
-    ws.on("close", () => {
+   ws.on("close", () => {
         connected = false;
+    
         console.log("🔴 Disconnected, reconnecting in 5s...");
-        setTimeout(connect, 5000);
+    
+        setTimeout(() => {
+            ws = connect();
+        }, 5000);
     });
 
     ws.on("error", (err) => {
